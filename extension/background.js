@@ -70,6 +70,53 @@ function connect() {
   ws.onerror = () => ws.close();
 }
 
+// ── Rechargement vers la version du morph ───────────────────────────────────
+//
+// Un rechargement tue la barre latérale ouverte : Chrome la laisse vide
+// jusqu'à ce qu'on la ferme. Et si l'extension n'a pas été chargée depuis le
+// dossier du morph, recharger ne change rien : chaque redémarrage du morph la
+// rechargeait de nouveau. Donc une seule fois par version visée, et jamais
+// pendant qu'une barre latérale est ouverte (on attend qu'elle se ferme).
+
+const RELOAD_KEY = "reloadTarget";
+const PANEL_PORT = "locaryn-panel";
+/** Barres latérales ouvertes (une par fenêtre). */
+const panneauxOuverts = new Set();
+/** Version à charger dès que la dernière barre latérale se ferme. */
+let versionEnAttente = null;
+
+/** La cible n'est retenue qu'au moment d'agir : un service worker arrêté
+ *  pendant l'attente doit pouvoir la redemander. */
+async function recharger(version) {
+  await api.storage.local.set({ [RELOAD_KEY]: version });
+  console.info("Locaryn : rechargement vers", version);
+  api.runtime.reload();
+}
+
+async function demanderRechargement(version) {
+  const r = await api.storage.local.get(RELOAD_KEY);
+  if (version && r[RELOAD_KEY] === version) {
+    console.info("Locaryn : déjà rechargée vers", version, "— le dossier chargé n'est pas celui du morph");
+    return;
+  }
+  if (panneauxOuverts.size > 0) {
+    console.info("Locaryn : rechargement vers", version, "à la fermeture de la barre latérale");
+    versionEnAttente = version;
+    return;
+  }
+  await recharger(version);
+}
+
+api.runtime.onConnect.addListener((port) => {
+  if (port.name !== PANEL_PORT) return;
+  panneauxOuverts.add(port);
+  port.onDisconnect.addListener(() => {
+    panneauxOuverts.delete(port);
+    if (panneauxOuverts.size > 0 || versionEnAttente === null) return;
+    recharger(versionEnAttente).catch((e) => console.warn("Locaryn : rechargement impossible", e));
+  });
+});
+
 function scheduleReconnect() {
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = setTimeout(connect, 3000);
@@ -108,9 +155,7 @@ async function onServerMessage(ws, raw) {
     return;
   }
   if (msg.type === "reload") {
-    // Le morph apporte une version plus récente : relire son dossier.
-    console.info("Locaryn : rechargement vers", msg.version);
-    api.runtime.reload();
+    await demanderRechargement(String(msg.version || ""));
     return;
   }
   if (msg.type === "panel_ack") {
@@ -454,7 +499,12 @@ async function dispatch(method, params) {
 // part au serveur MCP du morph par le pont ; Locaryn la relève, la poste dans
 // la conversation ouverte, et renvoie la réponse par le même chemin.
 
-const PANEL_KEY = "panel";
+/** Une conversation par onglet, une seule pour tous les onglets d'un groupe :
+ *  `panel:t<onglet>` ou `panel:g<groupe>`. */
+const PANEL_PREFIX = "panel:";
+/** Message de la personne → conversation, pour ranger la réponse. */
+const OWNER_KEY = "panelOwners";
+const OWNER_MAX = 200;
 const DRAFT_KEY = "panelDraft";
 const MODELS_KEY = "panelModels";
 const LABEL_KEY = "browserLabel";
@@ -464,15 +514,51 @@ function sessionStore() {
   return api.storage.session || api.storage.local;
 }
 
-async function panelLoad() {
-  const r = await sessionStore().get(PANEL_KEY);
-  const p = r[PANEL_KEY];
+/** La conversation d'un onglet : celle de son groupe s'il en a un. */
+function conversationOf(tab) {
+  if (!tab || tab.id === undefined) return "";
+  const groupe = typeof tab.groupId === "number" ? tab.groupId : -1;
+  return groupe >= 0 ? `g${groupe}` : `t${tab.id}`;
+}
+
+function validConversation(conv) {
+  return typeof conv === "string" && /^[tg]\d+$/.test(conv);
+}
+
+async function panelLoad(conv) {
+  const r = await sessionStore().get(PANEL_PREFIX + conv);
+  const p = r[PANEL_PREFIX + conv];
   return p && Array.isArray(p.messages) ? p : { messages: [] };
 }
 
-async function panelSave(p) {
+async function panelSave(conv, p) {
   p.messages = p.messages.slice(-PANEL_MAX);
-  await sessionStore().set({ [PANEL_KEY]: p });
+  await sessionStore().set({ [PANEL_PREFIX + conv]: p });
+}
+
+async function rememberOwner(id, conv) {
+  const r = await sessionStore().get(OWNER_KEY);
+  const owners = Array.isArray(r[OWNER_KEY]) ? r[OWNER_KEY] : [];
+  owners.push([id, conv]);
+  await sessionStore().set({ [OWNER_KEY]: owners.slice(-OWNER_MAX) });
+}
+
+/** Les conversations où chercher un message : la sienne d'abord. */
+async function ownerOf(id) {
+  const r = await sessionStore().get(OWNER_KEY);
+  const owners = Array.isArray(r[OWNER_KEY]) ? r[OWNER_KEY] : [];
+  const found = owners.find((o) => o[0] === id);
+  return found ? found[1] : "";
+}
+
+// Un onglet fermé ou un groupe défait emporte sa conversation.
+api.tabs.onRemoved.addListener((tabId) => {
+  sessionStore().remove(PANEL_PREFIX + `t${tabId}`).catch((e) => console.warn("Locaryn : conversation non effacée", e));
+});
+if (api.tabGroups && api.tabGroups.onRemoved) {
+  api.tabGroups.onRemoved.addListener((g) => {
+    sessionStore().remove(PANEL_PREFIX + `g${g.id}`).catch((e) => console.warn("Locaryn : conversation non effacée", e));
+  });
 }
 
 function newId() {
@@ -492,9 +578,10 @@ async function activePage() {
   }
 }
 
-async function panelSend(text, attachment) {
+async function panelSend(conv, text, attachment) {
   const clean = String(text || "").trim();
   if (!clean && !attachment) throw new Error("Message vide.");
+  if (!validConversation(conv)) throw new Error("Aucun onglet choisi pour cette conversation.");
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.connected) {
     throw new Error("Locaryn n'est pas relié : ouvrez Locaryn, puis le morph navigateur › Relier au navigateur.");
   }
@@ -505,9 +592,10 @@ async function panelSend(text, attachment) {
     page: (attachment && attachment.page) || (await activePage()),
     at: Date.now(),
   };
-  const p = await panelLoad();
+  const p = await panelLoad(conv);
   p.messages.push({ ...message, role: "user", status: "sent" });
-  await panelSave(p);
+  await panelSave(conv, p);
+  await rememberOwner(message.id, conv);
   await sessionStore().remove(DRAFT_KEY);
   notifyServer({ event: "panel_message", message });
   return { id: message.id };
@@ -543,19 +631,28 @@ async function panelSelectModel(model) {
 }
 
 async function panelMarkDelivered(ids) {
-  const p = await panelLoad();
-  let changed = false;
-  for (const m of p.messages) {
-    if (m.role === "user" && ids.includes(m.id) && m.status === "sent") {
-      m.status = "delivered";
-      changed = true;
+  for (const id of ids) {
+    const conv = await ownerOf(id);
+    if (!conv) continue;
+    const p = await panelLoad(conv);
+    let changed = false;
+    for (const m of p.messages) {
+      if (m.role === "user" && m.id === id && m.status === "sent") {
+        m.status = "delivered";
+        changed = true;
+      }
     }
+    if (changed) await panelSave(conv, p);
   }
-  if (changed) await panelSave(p);
 }
 
 async function panelAddReply(msg) {
-  const p = await panelLoad();
+  const conv = await ownerOf(msg.id);
+  if (!conv) {
+    console.warn("Locaryn : réponse sans conversation connue", msg.id);
+    return;
+  }
+  const p = await panelLoad(conv);
   for (const m of p.messages) {
     if (m.role === "user" && m.id === msg.id) m.status = "answered";
   }
@@ -566,7 +663,7 @@ async function panelAddReply(msg) {
     error: Boolean(msg.error),
     at: Date.now(),
   });
-  await panelSave(p);
+  await panelSave(conv, p);
 }
 
 /** Ouvre la barre latérale. À appeler dans le geste de la personne, avant
@@ -665,10 +762,14 @@ function answerAsync(promise, reply) {
 }
 
 api.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (msg.type === "panel_send") return answerAsync(panelSend(msg.text, msg.attachment), reply);
+  if (msg.type === "panel_send") return answerAsync(panelSend(msg.conversation, msg.text, msg.attachment), reply);
   if (msg.type === "panel_model") return answerAsync(panelSelectModel(msg.model), reply);
   if (msg.type === "panel_clear") {
-    return answerAsync(panelSave({ messages: [] }).then(() => ({ ok: true })), reply);
+    if (!validConversation(msg.conversation)) {
+      reply({ error: "Aucune conversation à effacer." });
+      return false;
+    }
+    return answerAsync(panelSave(msg.conversation, { messages: [] }).then(() => ({ ok: true })), reply);
   }
   if (msg.type === "user_stop" && sender.tab) {
     const id = sender.tab.id;

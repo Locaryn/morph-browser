@@ -291,3 +291,15 @@ textarea:focus-visible { outline: none; }
 .send:active:not(:disabled) { transform: scale(0.94); }
 .send.loading svg { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* La conversation affichée : celle de l'onglet actif, ou de son groupe. */
+.scope {
+  margin: 0;
+  padding: 4px 12px 8px;
+  color: var(--mut);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--line);
+}
